@@ -1,7 +1,7 @@
 [project]
 name = "tape-segmentation"
 version = "0.1.0"
-description = "Text-Anchored Prototype Equalization for semi-supervised medical image segmentation"
+description = "Learner-independent textual anchors for semi-supervised segmentation"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "CC-BY-NC-4.0" }

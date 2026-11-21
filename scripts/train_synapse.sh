@@ -45,16 +45,10 @@ TAPE_ARGS=(
 
 case "$VARIANT" in
   mean-teacher)
-    EXTRA=(--exp SynapsePNG/mean_teacher --tape 0 --gap_weight 0)
+    EXTRA=(--exp SynapsePNG/mean_teacher --tape 0)
     ;;
   tape)
-    EXTRA=(--exp SynapsePNG/tape "${TAPE_ARGS[@]}" --gap_weight 0)
-    ;;
-  online-gap)
-    EXTRA=(--exp SynapsePNG/tape_online_gap "${TAPE_ARGS[@]}" --gap_mode online --gap_weight 0.03)
-    ;;
-  gap-agent)
-    EXTRA=(--exp SynapsePNG/tape_gap_agent "${TAPE_ARGS[@]}" --gap_mode agent --gap_weight 0.03)
+    EXTRA=(--exp SynapsePNG/tape "${TAPE_ARGS[@]}")
     ;;
   *)
     echo "Unknown variant: $VARIANT" >&2

@@ -1,13 +1,13 @@
 # TAPE
 
-Official implementation of **TAPE: Text-Anchored Prototype Equalization for
-Semi-Supervised Medical Image Segmentation**.
+Official implementation of **Escaping Inherited Lock-in: Learner-Independent
+Textual Anchors for Semi-Supervised Segmentation**.
 
-TAPE addresses class-wise learning disparity in teacher--student segmentation.
-Frozen text-derived references provide class guidance that is independent of
-the student's predictions, while visual prototypes adapt that guidance to the
-target domain. The optional online-gap controller discovers difficult classes
-during training; GapAgent learns how strongly each class should be corrected.
+TAPE addresses inherited lock-in in teacher--student segmentation. Because an
+EMA teacher is derived from the learner, its supervision can inherit the same
+class-specific mistakes. TAPE introduces frozen textual references outside this
+feedback loop and uses them to anchor visual prototypes, providing guidance
+that does not originate from the learner's own predictions.
 
 > The repository is organized as a clean research release. Dataset assets,
 > pretrained text encoders, generated anchors, logs, and checkpoints are not
@@ -15,11 +15,10 @@ during training; GapAgent learns how strongly each class should be corrected.
 
 ## Method variants
 
-| Variant | Text anchors | Online difficulty | Learned controller |
-|---|:---:|:---:|:---:|
-| Mean Teacher |  |  |  |
-| TAPE | ✓ |  |  |
-
+| Variant | Learner-independent anchors | Isolated unlabeled path |
+|---|:---:|:---:|
+| Mean Teacher |  |  |
+| TAPE | ✓ | ✓ |
 
 ## Repository layout
 
@@ -67,9 +66,8 @@ Set the dataset root and launch one of the controlled variants:
 
 ```bash
 export SYNAPSE_ROOT=/path/to/synapse
-bash scripts/train_synapse.sh tape 0
-bash scripts/train_synapse.sh online-gap 1
-bash scripts/train_synapse.sh gap-agent 2
+bash scripts/train_synapse.sh mean-teacher 0
+bash scripts/train_synapse.sh tape 1
 ```
 
 All variants use the same split, seed, backbone, optimization schedule, and

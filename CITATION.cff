@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this code, please cite the TAPE paper."
-title: "TAPE: Text-Anchored Prototype Equalization for Semi-Supervised Medical Image Segmentation"
+title: "Escaping Inherited Lock-in: Learner-Independent Textual Anchors for Semi-Supervised Segmentation"
 type: software
 authors:
   - name: "TAPE Authors"

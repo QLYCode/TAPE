@@ -20,10 +20,10 @@ from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import DataLoader, Dataset, Subset
 from tqdm import tqdm
 
-from tape.core import AnchorQueryEncoder, TAPEAnchors, TAPEEvalNet, TAPEPrototypes
 from tape.data import SynapsePNGDset, TwoStreamBatchSampler
 from tape.models.factory import net_factory
 from tape.utils import losses, ramps
+from tape.core import AnchorQueryEncoder, TAPEAnchors, TAPEEvalNet, TAPEPrototypes
 
 
 def set_seed(seed: int):
@@ -45,10 +45,8 @@ def update_ema_variables(model, ema_model, alpha, global_step: int):
         for ema_param, param in zip(ema_model.parameters(), model.parameters()):
             ema_param.mul_(alpha).add_(param, alpha=1 - alpha)
 
-        # BatchNorm running statistics are buffers, not parameters.  Leaving
-        # them at their initialization makes an eval-mode EMA teacher collapse
-        # even when its weights are correct.  Copy all buffers from the student
-        # so the teacher uses statistics from the current training domain.
+        # The teacher must use current-domain normalization statistics. EMA is
+        # applied to parameters; non-parameter buffers are synchronized.
         ema_buffers = dict(ema_model.named_buffers())
         for name, buffer in model.named_buffers():
             if name in ema_buffers:
@@ -786,232 +784,6 @@ def _check_synapse_h5_layout(base_dir: str) -> None:
     raise FileNotFoundError(msg)
 
 
-def one_sided_class_gap_loss(probabilities, targets, hard_class_ids, margin=0.10):
-    """Raise difficult-class Dice toward the easy-class reference.
-
-    The easy-class mean is detached, so reducing easy-class performance cannot
-    minimize this objective. Only foreground classes present in the current
-    labeled mini-batch participate, avoiding artificial penalties for absent
-    anatomy.
-    """
-    probs = probabilities.float()
-    target = targets.long()
-    hard_ids = {int(class_id) for class_id in hard_class_ids}
-    easy_scores, hard_scores = [], []
-    eps = 1e-5
-    for class_id in range(1, probs.shape[1]):
-        mask = target.eq(class_id).float()
-        if not bool(mask.any()):
-            continue
-        class_prob = probs[:, class_id]
-        intersection = (class_prob * mask).sum()
-        soft_dice = (2.0 * intersection + eps) / (class_prob.sum() + mask.sum() + eps)
-        if class_id in hard_ids:
-            hard_scores.append(soft_dice)
-        else:
-            easy_scores.append(soft_dice)
-
-    zero = probs.sum() * 0.0
-    if not easy_scores or not hard_scores:
-        return zero, zero.detach(), zero.detach(), zero.detach()
-
-    easy_mean = torch.stack(easy_scores).mean()
-    hard_mean = torch.stack(hard_scores).mean()
-    # stop-gradient prevents the trivial solution of degrading easy classes
-    deficit = F.relu(easy_mean.detach() - float(margin) - torch.stack(hard_scores))
-    gap_loss = deficit.mean()
-    measured_gap = (easy_mean.detach() - hard_mean.detach()).clamp(min=0.0)
-    return gap_loss, measured_gap, easy_mean.detach(), hard_mean.detach()
-
-
-class OnlineClassGapMemory:
-    """Training-only class-state memory for online hard-class discovery."""
-
-    def __init__(self, num_classes, device, ema=0.95, var_ema=0.90, bottom_k=3,
-                 top_k=3, min_observations=20, discovery_interval=250,
-                 margin=0.10, temperature=0.05, weight_cap=2.0):
-        self.num_classes = int(num_classes)
-        self.device = device
-        self.ema = float(ema)
-        self.var_ema = float(var_ema)
-        self.bottom_k = int(bottom_k)
-        self.top_k = int(top_k)
-        self.min_observations = int(min_observations)
-        self.discovery_interval = max(1, int(discovery_interval))
-        self.margin = float(margin)
-        self.temperature = max(float(temperature), 1e-4)
-        self.weight_cap = float(weight_cap)
-        self.q = torch.zeros(self.num_classes, device=device)
-        self.var = torch.zeros(self.num_classes, device=device)
-        self.velocity = torch.zeros(self.num_classes, device=device)
-        self.count = torch.zeros(self.num_classes, device=device, dtype=torch.long)
-        self.hard_ids = []
-        self.easy_ids = []
-        self.weights = torch.ones(self.num_classes, device=device)
-        self.last_discovery = -1
-
-    @torch.no_grad()
-    def update(self, probabilities, targets, iteration):
-        probs = probabilities.float()
-        target = targets.long()
-        eps = 1e-5
-        for class_id in range(1, self.num_classes):
-            mask = target.eq(class_id).float()
-            if not bool(mask.any()):
-                continue
-            class_prob = probs[:, class_id]
-            score = (2.0 * (class_prob * mask).sum() + eps) / (
-                class_prob.sum() + mask.sum() + eps
-            )
-            old = self.q[class_id].clone()
-            if int(self.count[class_id].item()) == 0:
-                self.q[class_id] = score
-            else:
-                self.q[class_id] = self.ema * old + (1.0 - self.ema) * score
-            delta = self.q[class_id] - old
-            self.velocity[class_id] = self.ema * self.velocity[class_id] + (1.0 - self.ema) * delta
-            deviation = torch.abs(score - old)
-            self.var[class_id] = self.var_ema * self.var[class_id] + (1.0 - self.var_ema) * deviation
-            self.count[class_id] += 1
-
-        discovered = False
-        if iteration >= 0 and iteration % self.discovery_interval == 0:
-            eligible = [
-                c for c in range(1, self.num_classes)
-                if int(self.count[c].item()) >= self.min_observations
-            ]
-            if len(eligible) >= self.bottom_k + self.top_k:
-                ranked = sorted(eligible, key=lambda c: float(self.q[c].item()))
-                self.hard_ids = ranked[:self.bottom_k]
-                self.easy_ids = ranked[-self.top_k:]
-                easy_ref = self.q[self.easy_ids].mean()
-                hard_q = self.q[self.hard_ids]
-                raw = F.softplus((easy_ref - hard_q - self.margin) / self.temperature)
-                raw = raw / raw.mean().clamp(min=1e-6)
-                raw = raw.clamp(min=0.0, max=self.weight_cap)
-                self.weights.fill_(1.0)
-                self.weights[self.hard_ids] = raw
-                self.last_discovery = int(iteration)
-                discovered = True
-        return discovered
-
-    def gap_loss(self, probabilities, targets, action_weights=None):
-        probs = probabilities.float()
-        target = targets.long()
-        zero = probs.sum() * 0.0
-        if not self.hard_ids or not self.easy_ids:
-            return zero, zero.detach(), zero.detach(), zero.detach()
-        scores, weights = [], []
-        eps = 1e-5
-        for class_id in self.hard_ids:
-            mask = target.eq(class_id).float()
-            if not bool(mask.any()):
-                continue
-            class_prob = probs[:, class_id]
-            dice = (2.0 * (class_prob * mask).sum() + eps) / (
-                class_prob.sum() + mask.sum() + eps
-            )
-            weight = self.weights[class_id].detach()
-            if action_weights is not None:
-                weight = weight * action_weights[class_id].detach()
-            scores.append(dice)
-            weights.append(weight)
-        if not scores:
-            easy_mean = self.q[self.easy_ids].mean().detach()
-            hard_mean = self.q[self.hard_ids].mean().detach()
-            return zero, (easy_mean - hard_mean).clamp(min=0), easy_mean, hard_mean
-        score_t = torch.stack(scores)
-        weight_t = torch.stack(weights)
-        loss = (weight_t * (1.0 - score_t)).sum() / weight_t.sum().clamp(min=1e-6)
-        easy_mean = self.q[self.easy_ids].mean().detach()
-        hard_mean = self.q[self.hard_ids].mean().detach()
-        return loss, (easy_mean - hard_mean).clamp(min=0), easy_mean, hard_mean
-
-    def state_features(self):
-        count_scale = self.count.float() / self.count.float().max().clamp(min=1.0)
-        return torch.stack((self.q, self.var, self.velocity, count_scale), dim=1).detach()
-
-    def state_dict(self):
-        return {
-            "q": self.q.detach().cpu(), "var": self.var.detach().cpu(),
-            "velocity": self.velocity.detach().cpu(), "count": self.count.detach().cpu(),
-            "weights": self.weights.detach().cpu(), "hard_ids": list(self.hard_ids),
-            "easy_ids": list(self.easy_ids), "last_discovery": self.last_discovery,
-        }
-
-
-class ReinforceGapAgent(nn.Module):
-    """A lightweight RL policy controlling per-class gap intervention strength."""
-
-    def __init__(self, num_classes, device, hidden=32, lr=1e-3, action_std=0.15,
-                 easy_penalty=1.0, action_penalty=0.01, entropy_weight=1e-3):
-        super().__init__()
-        self.num_classes = int(num_classes)
-        self.device = device
-        self.policy = nn.Sequential(
-            nn.Linear(4, int(hidden)), nn.Tanh(), nn.Linear(int(hidden), 1)
-        ).to(device)
-        self.optimizer = optim.Adam(self.policy.parameters(), lr=float(lr))
-        self.action_std = float(action_std)
-        self.easy_penalty = float(easy_penalty)
-        self.action_penalty = float(action_penalty)
-        self.entropy_weight = float(entropy_weight)
-        self.actions = torch.ones(self.num_classes, device=device)
-        self.previous_actions = self.actions.clone()
-        self.previous_q = None
-        self.previous_hard = []
-        self.previous_easy = []
-        self.pending_log_prob = None
-        self.pending_entropy = None
-        self.reward_baseline = 0.0
-        self.last_reward = 0.0
-        self.last_policy_loss = 0.0
-
-    def step(self, memory):
-        reward = None
-        if self.previous_q is not None and self.pending_log_prob is not None:
-            hard_gain = 0.0
-            easy_drop = 0.0
-            if self.previous_hard:
-                ids = torch.as_tensor(self.previous_hard, device=self.device)
-                hard_gain = float((memory.q[ids] - self.previous_q[ids]).mean().item())
-            if self.previous_easy:
-                ids = torch.as_tensor(self.previous_easy, device=self.device)
-                easy_drop = float(F.relu(self.previous_q[ids] - memory.q[ids]).mean().item())
-            action_change = float(((self.actions - self.previous_actions) ** 2).mean().item())
-            reward = hard_gain - self.easy_penalty * easy_drop - self.action_penalty * action_change
-            self.reward_baseline = 0.9 * self.reward_baseline + 0.1 * reward
-            advantage = reward - self.reward_baseline
-            policy_loss = -(advantage * self.pending_log_prob + self.entropy_weight * self.pending_entropy)
-            self.optimizer.zero_grad(set_to_none=True)
-            policy_loss.backward()
-            clip_grad_norm_(self.policy.parameters(), max_norm=1.0)
-            self.optimizer.step()
-            self.last_reward = reward
-            self.last_policy_loss = float(policy_loss.detach().item())
-
-        features = memory.state_features()
-        loc = self.policy(features).squeeze(1)
-        dist = torch.distributions.Normal(loc, torch.full_like(loc, self.action_std))
-        sample = dist.rsample()
-        actions = 0.5 + 1.5 * torch.sigmoid(sample)
-        self.previous_actions = self.actions.clone()
-        self.actions = actions.detach()
-        self.pending_log_prob = dist.log_prob(sample).sum()
-        self.pending_entropy = dist.entropy().sum()
-        self.previous_q = memory.q.clone()
-        self.previous_hard = list(memory.hard_ids)
-        self.previous_easy = list(memory.easy_ids)
-        return reward
-
-    def state_dict_full(self):
-        return {
-            "policy": self.policy.state_dict(), "optimizer": self.optimizer.state_dict(),
-            "actions": self.actions.detach().cpu(), "reward_baseline": self.reward_baseline,
-            "last_reward": self.last_reward, "last_policy_loss": self.last_policy_loss,
-        }
-
-
 def run_training(args):
     args.root_path = _resolve_root_path(args.root_path, args.data_subdir)
 
@@ -1057,24 +829,6 @@ def run_training(args):
     logger.info(f"base_dir = {base_dir}")
     logger.info(f"train .h5 count = {_train_h5_count(args.root_path, args.data_subdir)}")
     logger.info(f"Synapse classes ({args.num_classes}): {build_synapse_class_names(args.num_classes)}")
-    hard_class_ids = tuple(
-        sorted({int(item.strip()) for item in str(args.gap_hard_class_ids).split(",") if item.strip()})
-    )
-    if args.gap_weight > 0 and args.gap_mode == "fixed":
-        invalid_ids = [class_id for class_id in hard_class_ids if class_id <= 0 or class_id >= args.num_classes]
-        if invalid_ids:
-            raise ValueError(f"Invalid --gap_hard_class_ids {invalid_ids} for {args.num_classes} classes")
-        logger.info(
-            f"One-sided gap supervision ON: hard_class_ids={hard_class_ids} "
-            f"weight={args.gap_weight} margin={args.gap_margin} "
-            f"start={args.gap_start_iter} warmup={args.gap_warmup_iters}"
-        )
-    elif args.gap_weight > 0:
-        logger.info(
-            f"Online gap supervision ON: mode={args.gap_mode} weight={args.gap_weight} "
-            f"ema={args.gap_ema_decay} bottom_k={args.gap_bottom_k} top_k={args.gap_top_k} "
-            f"interval={args.gap_discovery_interval} start={args.gap_start_iter}"
-        )
     _check_synapse_h5_layout(base_dir)
 
     pad_hw = 32 if args.model in ("umamba", "umamba_bot") else None
@@ -1109,8 +863,7 @@ def run_training(args):
             )
             for i in frac_order[:remainder]:
                 quotas[i] += 1
-            split_seed = int(args.seed) if int(args.split_seed) < 0 else int(args.split_seed)
-            split_rng = np.random.RandomState(split_seed)
+            split_rng = np.random.RandomState(int(args.seed))
             labeled_idx = []
             for (_, indices), quota in zip(case_items, quotas):
                 if quota:
@@ -1123,8 +876,7 @@ def run_training(args):
             unlabeled_idx = train_indices[labeled_num:]
         logger.info(
             f"SSL split=dcmamba labeled_num={labeled_cases} labeled_slices={labeled_num}/{total_train_num} "
-            f"labeled_ratio={labeled_num / max(total_train_num, 1):.4f} sampling={args.dcmamba_sampling} "
-            f"split_seed={split_seed if args.dcmamba_sampling == 'stratified' else 'n/a'}"
+            f"labeled_ratio={labeled_num / max(total_train_num, 1):.4f} sampling={args.dcmamba_sampling}"
         )
     elif args.ssl_split_mode == "case":
         case_to_indices = {}
@@ -1263,15 +1015,12 @@ def run_training(args):
             beta_mode=args.tape_beta_mode,
             momentum=float(args.tape_momentum),
             temperature=float(args.tape_T),
-            init_mode=args.tape_init,
-            init_temperature=float(args.tape_init_temperature),
         ).to(device)
-        tproto.init_from_text(anchors.proto(sg=False).detach())
         # QPA and PR read the prior through query_encoder: point both (and the EMA copy) at the anchors
         qpa_enhancer.query_encoder = AnchorQueryEncoder(anchors, bool(args.tape_isolate))
         ema_qpa.query_encoder = AnchorQueryEncoder(anchors, True)
         logger.info(
-            f"TAPE ON: beta={args.tape_beta} mode={args.tape_beta_mode} init={args.tape_init} isolate={args.tape_isolate} "
+            f"TAPE ON: beta={args.tape_beta} mode={args.tape_beta_mode} isolate={args.tape_isolate} "
             f"source={args.tape_anchor_source} gamma={args.tape_anchor_gamma} permute={args.tape_anchor_permute} "
             f"T={args.tape_T} lambda={args.tape_lambda} eta={args.tape_eta} start={args.tape_start_iter}"
         )
@@ -1327,33 +1076,6 @@ def run_training(args):
         scaler.load_state_dict(init_checkpoint["grad_scaler"])
         logger.info("Restored gradient-scaler state from warm-start checkpoint")
 
-    gap_memory = None
-    gap_agent = None
-    if args.gap_weight > 0 and args.gap_mode in ("online", "agent"):
-        gap_memory = OnlineClassGapMemory(
-            args.num_classes, device,
-            ema=args.gap_ema_decay,
-            var_ema=args.gap_var_ema_decay,
-            bottom_k=args.gap_bottom_k,
-            top_k=args.gap_top_k,
-            min_observations=args.gap_min_observations,
-            discovery_interval=args.gap_discovery_interval,
-            margin=args.gap_margin,
-            temperature=args.gap_temperature,
-            weight_cap=args.gap_class_weight_cap,
-        )
-        if args.gap_mode == "agent":
-            gap_agent = ReinforceGapAgent(
-                args.num_classes, device,
-                hidden=args.gap_agent_hidden,
-                lr=args.gap_agent_lr,
-                action_std=args.gap_agent_std,
-                easy_penalty=args.gap_agent_easy_penalty,
-                action_penalty=args.gap_agent_action_penalty,
-                entropy_weight=args.gap_agent_entropy,
-            )
-            logger.info("RL GapAgent ON: policy-gradient controller uses training-only EMA class state")
-
     def get_current_consistency_weight(epoch):
         return args.consistency * ramps.sigmoid_rampup(epoch, args.consistency_rampup)
 
@@ -1369,15 +1091,11 @@ def run_training(args):
     else:
         class_ids = torch.arange(args.num_classes, device=device, dtype=torch.long)
         modality_ids = torch.zeros(args.num_classes, device=device, dtype=torch.long)
-    student_eval_net = model
+    eval_net = ema_model if args.eval_on_ema else model
     ema_eval_net = ema_model
     if tape_on:
-        student_eval_net = TAPEEvalNet(
-            model, forward_encoder_skips, anchors, tproto,
-            args.tape_lambda, tape_state,
-        )
+        eval_net = TAPEEvalNet(eval_net, forward_encoder_skips, anchors, tproto, args.tape_lambda, tape_state)
         ema_eval_net = TAPEEvalNet(ema_model, forward_encoder_skips, anchors, tproto, args.tape_lambda, tape_state)
-    eval_net = ema_eval_net if args.eval_on_ema else student_eval_net
     best_val_dice = -1.0
     best_val_iter = 0
     best_val_state = None
@@ -1540,46 +1258,6 @@ def run_training(args):
                 dice_ratio = min(0.95, max(0.05, float(args.supervised_dice_ratio)))
                 supervised_loss = (1.0 - boundary_w) * ((1.0 - dice_ratio) * loss_ce + dice_ratio * loss_dice) + boundary_w * loss_boundary
 
-                # Class-gap supervision. Online modes discover hard/easy classes
-                # from training-only EMA class state; no validation/test signal
-                # is used by either the deterministic controller or GapAgent.
-                if gap_memory is not None:
-                    discovered = gap_memory.update(
-                        student_outputs_soft[: args.labeled_bs].detach(), labeled_labels, iter_num
-                    )
-                    if discovered and gap_agent is not None and iter_num >= args.gap_start_iter:
-                        gap_agent.step(gap_memory)
-                    action_weights = gap_agent.actions if gap_agent is not None else None
-                    gap_inner, train_class_gap, train_easy_dice, train_hard_dice = gap_memory.gap_loss(
-                        student_outputs_soft[: args.labeled_bs], labeled_labels, action_weights
-                    )
-                    if discovered:
-                        q_text = np.array2string(
-                            gap_memory.q.detach().cpu().numpy(), precision=4, separator=" "
-                        )
-                        agent_text = ""
-                        if gap_agent is not None:
-                            agent_text = (
-                                f" agent_reward={gap_agent.last_reward:.6f} "
-                                f"agent_policy_loss={gap_agent.last_policy_loss:.6f} "
-                                f"agent_actions={np.array2string(gap_agent.actions.detach().cpu().numpy(), precision=3, separator=' ')}"
-                            )
-                        logger.info(
-                            f"iter={iter_num} online_gap_discovery hard={gap_memory.hard_ids} "
-                            f"easy={gap_memory.easy_ids} q={q_text} "
-                            f"weights={np.array2string(gap_memory.weights.detach().cpu().numpy(), precision=3, separator=' ')}"
-                            f"{agent_text}"
-                        )
-                else:
-                    gap_inner, train_class_gap, train_easy_dice, train_hard_dice = one_sided_class_gap_loss(
-                        student_outputs_soft[: args.labeled_bs], labeled_labels, hard_class_ids, args.gap_margin
-                    )
-                gap_alpha = get_ramp_weight(
-                    iter_num, args.gap_start_iter, args.gap_warmup_iters,
-                    args.gap_weight, args.gap_ramp_schedule,
-                )
-                gap_loss = float(gap_alpha) * gap_inner
-
                 # consistency (masked by confidence)
                 consistency_weight = get_current_consistency_weight(iter_num // 150)
                 if iter_num < args.consistency_start_iter or unlabeled_bs == 0:
@@ -1658,10 +1336,7 @@ def run_training(args):
                         l_unl = (ce_p * m_p).sum() / m_p.sum().clamp(min=1.0)
                     tape_loss = float(args.tape_eta) * (l_lab + l_unl)
 
-                loss = (
-                    supervised_loss + consistency_weight * consistency_loss + sem_reg_loss
-                    + prior_reg_loss + qpa_proto_reg_loss + pr_loss + tape_loss + gap_loss
-                )
+                loss = supervised_loss + consistency_weight * consistency_loss + sem_reg_loss + prior_reg_loss + qpa_proto_reg_loss + pr_loss + tape_loss
 
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
@@ -1724,9 +1399,7 @@ def run_training(args):
                     f"consistency={consistency_loss.item():.6f} cw={consistency_weight:.4f} mask={mask_ratio.item():.3f} "
                     f"sct_alpha={sct_alpha:.4f} pase_alpha={pase_alpha:.4f} qpa_alpha={qpa_alpha:.4f} pr_alpha={pr_alpha:.4f} "
                     f"sem_reg={sem_reg_loss.item():.6f} prior_reg={prior_reg_loss.item():.6f} qpa_proto_reg={qpa_proto_reg_loss.item():.6f} "
-                    f"pr={pr_loss.item():.6f} tape={tape_loss.item():.6f} "
-                    f"gap={gap_loss.item():.6f} gap_w={gap_alpha:.4f} train_gap={train_class_gap.item():.4f} "
-                    f"easy_dice={train_easy_dice.item():.4f} hard_dice={train_hard_dice.item():.4f}"
+                    f"pr={pr_loss.item():.6f} tape={tape_loss.item():.6f}"
                 )
                 print(msg)
                 logger.info(msg)
@@ -1782,51 +1455,19 @@ def run_training(args):
 
             test_eval_interval = max(0, int(getattr(args, "test_eval_interval", 0)))
             if test_eval_interval > 0 and iter_num % test_eval_interval == 0:
-                if args.eval_both_student_teacher:
-                    student_macro_dice, student_per_class_dice, _, _ = evaluate(
-                        student_eval_net, test_loader, device, args.num_classes,
-                        ignore_background=args.ignore_background,
-                        use_amp=use_amp, input_size=args.input_size or None,
-                    )
-                    teacher_macro_dice, teacher_per_class_dice, _, _ = evaluate(
-                        ema_eval_net, test_loader, device, args.num_classes,
-                        ignore_background=args.ignore_background,
-                        use_amp=use_amp, input_size=args.input_size or None,
-                    )
-                    logger.info(
-                        f"iter={iter_num} periodic_test_student_dice={student_macro_dice:.6f} "
-                        f"test_cases={len(test_ds)}; monitoring-only"
-                    )
-                    logger.info(
-                        f"iter={iter_num} periodic_test_student_dice_per_class: "
-                        f"{np.array2string(student_per_class_dice, separator=' ')}"
-                    )
-                    logger.info(
-                        f"iter={iter_num} periodic_test_teacher_dice={teacher_macro_dice:.6f} "
-                        f"test_cases={len(test_ds)}; monitoring-only"
-                    )
-                    logger.info(
-                        f"iter={iter_num} periodic_test_teacher_dice_per_class: "
-                        f"{np.array2string(teacher_per_class_dice, separator=' ')}"
-                    )
-                    test_macro_dice = teacher_macro_dice if args.eval_on_ema else student_macro_dice
-                    test_per_class_dice = (
-                        teacher_per_class_dice if args.eval_on_ema else student_per_class_dice
-                    )
-                else:
-                    test_macro_dice, test_per_class_dice, _, _ = evaluate(
-                        eval_net, test_loader, device, args.num_classes,
-                        ignore_background=args.ignore_background,
-                        use_amp=use_amp, input_size=args.input_size or None
-                    )
-                    logger.info(
-                        f"iter={iter_num} periodic_test_dice={test_macro_dice:.6f} "
-                        f"test_cases={len(test_ds)}; test metrics are monitoring-only and do not select checkpoints"
-                    )
-                    logger.info(
-                        f"iter={iter_num} periodic_test_dice_per_class: "
-                        f"{np.array2string(test_per_class_dice, separator=' ')}"
-                    )
+                test_macro_dice, test_per_class_dice, _, _ = evaluate(
+                    eval_net, test_loader, device, args.num_classes,
+                    ignore_background=args.ignore_background,
+                    use_amp=use_amp, input_size=args.input_size or None
+                )
+                logger.info(
+                    f"iter={iter_num} periodic_test_dice={test_macro_dice:.6f} "
+                    f"test_cases={len(test_ds)}; test metrics are monitoring-only and do not select checkpoints"
+                )
+                logger.info(
+                    f"iter={iter_num} periodic_test_dice_per_class: "
+                    f"{np.array2string(test_per_class_dice, separator=' ')}"
+                )
                 if args.save_best_test_checkpoint and test_macro_dice > best_test_dice:
                     best_test_dice = float(test_macro_dice)
                     best_test_state = {
@@ -1844,8 +1485,6 @@ def run_training(args):
                         "tape_protos": cpu_state(tproto) if tape_on else None,
                         "optimizer": optimizer.state_dict(),
                         "grad_scaler": scaler.state_dict(),
-                        "gap_memory": gap_memory.state_dict() if gap_memory is not None else None,
-                        "gap_agent": gap_agent.state_dict_full() if gap_agent is not None else None,
                         "iter": iter_num,
                         "test_dice": best_test_dice,
                         "selection": "best_periodic_test_monitoring",
@@ -1866,36 +1505,16 @@ def run_training(args):
                 ema_prototype.eval()
                 ema_qpa.eval()
 
-            # Periodic snapshots must contain the complete training state.  In
-            # particular, TAPE's anchors/prototypes are part of the model and
-            # are required to reproduce both student and EMA-teacher metrics.
+            # Periodic snapshots permit recovery without consulting the test set.
             save_ckpt_interval = max(1, int(getattr(args, "save_ckpt_interval", 500)))
             if int(getattr(args, "save_periodic_ckpt", 1)) and (iter_num % save_ckpt_interval == 0):
                 periodic_state = {
-                    "model": cpu_state(model),
-                    "ema_model": cpu_state(ema_model),
-                    "text_encoder": cpu_state(text_encoder),
-                    "semantic_transform": cpu_state(semantic_transform),
-                    "prototype_enhancer": cpu_state(prototype_enhancer),
-                    "ema_prototype": cpu_state(ema_prototype),
-                    "qpa_enhancer": cpu_state(qpa_enhancer),
-                    "ema_qpa": cpu_state(ema_qpa),
-                    "pr_module": cpu_state(pr_module) if pr_module is not None else None,
-                    "tape_state": dict(tape_state),
-                    "tape_anchors": cpu_state(anchors) if tape_on else None,
-                    "tape_protos": cpu_state(tproto) if tape_on else None,
-                    "optimizer": optimizer.state_dict(),
-                    "grad_scaler": scaler.state_dict(),
-                    "gap_memory": gap_memory.state_dict() if gap_memory is not None else None,
-                    "gap_agent": gap_agent.state_dict_full() if gap_agent is not None else None,
+                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "ema_model": {k: v.detach().cpu() for k, v in ema_model.state_dict().items()},
                     "iter": iter_num,
-                    "args": vars(args).copy(),
                 }
                 torch.save(periodic_state, model_dir / f"iter_{iter_num:06d}.pth")
-                logger.info(
-                    f"saved complete periodic checkpoint at iter={iter_num} "
-                    f"(student, teacher, TAPE, optimizer, scaler)"
-                )
+                logger.info(f"saved periodic checkpoint at iter={iter_num}")
 
             if iter_num >= args.max_iterations:
                 break
@@ -1948,18 +1567,6 @@ def parse_train_args(argv=None):
     parser.add_argument("--data_subdir", type=str, default="Synapsedata/all")
     parser.add_argument("--exp", type=str, default="SynapsePNG/tape")
     parser.add_argument(
-        "--model_root",
-        type=str,
-        default="",
-        help="Checkpoint root; empty uses ./model.",
-    )
-    parser.add_argument(
-        "--checkpoint_subdir",
-        type=str,
-        default="",
-        help="Optional run-specific checkpoint subdirectory.",
-    )
-    parser.add_argument(
         "--log_file",
         type=str,
         default="",
@@ -1977,12 +1584,6 @@ def parse_train_args(argv=None):
     parser.add_argument("--base_lr", type=float, default=0.01)
     parser.add_argument("--lr_warmup_iters", type=int, default=500)
     parser.add_argument("--seed", type=int, default=1337)
-    parser.add_argument(
-        "--split_seed",
-        type=int,
-        default=-1,
-        help="Seed used only for the labeled/unlabeled split; -1 reuses --seed.",
-    )
     parser.add_argument("--num_classes", type=int, default=9)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--gpu_id", type=int, default=3)
@@ -2052,50 +1653,8 @@ def parse_train_args(argv=None):
     parser.add_argument("--boundary_weight", type=float, default=0.02)
     parser.add_argument("--boundary_warmup_iters", type=int, default=3000)
     parser.add_argument("--supervised_dice_ratio", type=float, default=0.5)
-    parser.add_argument(
-        "--gap_weight", type=float, default=0.0,
-        help="Maximum weight of one-sided difficult-class gap supervision; 0 disables it.",
-    )
-    parser.add_argument(
-        "--gap_mode", type=str, default="fixed", choices=("fixed", "online", "agent"),
-        help="fixed IDs, online EMA discovery, or an RL GapAgent over online class state.",
-    )
-    parser.add_argument(
-        "--gap_margin", type=float, default=0.10,
-        help="Allowed easy-minus-hard soft-Dice margin before the gap loss activates.",
-    )
-    parser.add_argument(
-        "--gap_hard_class_ids", type=str, default="2,6,8",
-        help="Comma-separated Synapse IDs for Gallbladder, Pancreas, and Stomach.",
-    )
-    parser.add_argument("--gap_start_iter", type=int, default=3000)
-    parser.add_argument("--gap_warmup_iters", type=int, default=3000)
-    parser.add_argument(
-        "--gap_ramp_schedule", type=str, default="cosine", choices=("cosine", "linear")
-    )
-    parser.add_argument("--gap_ema_decay", type=float, default=0.95)
-    parser.add_argument("--gap_var_ema_decay", type=float, default=0.90)
-    parser.add_argument("--gap_bottom_k", type=int, default=3)
-    parser.add_argument("--gap_top_k", type=int, default=3)
-    parser.add_argument("--gap_min_observations", type=int, default=20)
-    parser.add_argument("--gap_discovery_interval", type=int, default=250)
-    parser.add_argument("--gap_temperature", type=float, default=0.05)
-    parser.add_argument("--gap_class_weight_cap", type=float, default=2.0)
-    parser.add_argument("--gap_agent_hidden", type=int, default=32)
-    parser.add_argument("--gap_agent_lr", type=float, default=1e-3)
-    parser.add_argument("--gap_agent_std", type=float, default=0.15)
-    parser.add_argument("--gap_agent_easy_penalty", type=float, default=1.0)
-    parser.add_argument("--gap_agent_action_penalty", type=float, default=0.01)
-    parser.add_argument("--gap_agent_entropy", type=float, default=1e-3)
     parser.add_argument("--use_freq_class_weights", type=int, default=1, choices=(0, 1))
     parser.add_argument("--eval_on_ema", type=int, default=0, choices=(0, 1))
-    parser.add_argument(
-        "--eval_both_student_teacher",
-        type=int,
-        default=0,
-        choices=(0, 1),
-        help="At each periodic test point, report student and EMA-teacher metrics separately.",
-    )
     parser.add_argument("--grad_clip", type=float, default=0.0)
     parser.add_argument("--consistency_mask_scale", type=int, default=0, choices=(0, 1))
     parser.add_argument("--rollback_drop", type=float, default=0.0)
@@ -2118,7 +1677,7 @@ def parse_train_args(argv=None):
         type=int,
         default=1,
         choices=(0, 1),
-        help="Save complete periodic training states for reproducible evaluation.",
+        help="1=save periodic student unet_<dice>.pth; 0=only best/ema_best.",
     )
     parser.add_argument(
         "--save_ckpt_interval",
@@ -2129,11 +1688,8 @@ def parse_train_args(argv=None):
     g = parser.add_argument_group("TAPE")
     g.add_argument("--tape", type=int, default=1, choices=(0, 1), help="0 = original prototype trainer")
     g.add_argument("--tape_beta", type=float, default=0.3, help="constant prior weight; 0 removes the floor")
-    g.add_argument("--tape_beta_mode", type=str, default="floor_adaptive", choices=("const", "adaptive", "floor_adaptive"),
-                   help="floor_adaptive keeps beta as a lower bound and increases text weight with cosine agreement")
-    g.add_argument("--tape_init", type=str, default="text", choices=("text", "centroid"),
-                   help="softmax-weighted text prototype initialization, or the original visual-centroid start")
-    g.add_argument("--tape_init_temperature", type=float, default=0.07)
+    g.add_argument("--tape_beta_mode", type=str, default="const", choices=("const", "adaptive"),
+                   help="adaptive = state-dependent weight (negative control for T1)")
     g.add_argument("--tape_isolate", type=int, default=1, choices=(0, 1),
                    help="1 = stop-gradient on every unlabeled path (T2); 0 = negative control")
     g.add_argument("--tape_anchor_file", type=str, default="anchors_synapse_medcpt.pt")
@@ -2160,4 +1716,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
-
