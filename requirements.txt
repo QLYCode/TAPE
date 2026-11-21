@@ -1,0 +1,13 @@
+numpy>=1.23
+scipy>=1.10
+h5py>=3.8
+opencv-python>=4.8
+Pillow>=9.5
+matplotlib>=3.7
+tqdm>=4.65
+torch>=2.0
+torchvision>=0.15
+einops>=0.6
+dynamic-network-architectures>=0.3
+transformers>=4.38
+

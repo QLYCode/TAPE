@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the TAPE paper."
+title: "TAPE: Text-Anchored Prototype Equalization for Semi-Supervised Medical Image Segmentation"
+type: software
+authors:
+  - name: "TAPE Authors"
+repository-code: "https://github.com/QLYCode/TAPE"
+license: "CC-BY-NC-4.0"
+version: 0.1.0
