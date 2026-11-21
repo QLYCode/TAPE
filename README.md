@@ -19,8 +19,7 @@ during training; GapAgent learns how strongly each class should be corrected.
 |---|:---:|:---:|:---:|
 | Mean Teacher |  |  |  |
 | TAPE | ✓ |  |  |
-| TAPE + Online Gap | ✓ | ✓ |  |
-| TAPE + GapAgent | ✓ | ✓ | ✓ |
+
 
 ## Repository layout
 
