@@ -9,6 +9,11 @@ class-specific mistakes. TAPE introduces frozen textual references outside this
 feedback loop and uses them to anchor visual prototypes, providing guidance
 that does not originate from the learner's own predictions.
 
+The repository now includes both the Synapse medical-segmentation experiments
+and a Pascal VOC 2012 extension with a DINOv2-B backbone. The latter evaluates
+whether learner-independent anchors also transfer to natural-image semantic
+segmentation under the original 92--1,464-label protocol.
+
 > The repository is organized as a clean research release. Dataset assets,
 > pretrained text encoders, generated anchors, logs, and checkpoints are not
 > included.
@@ -32,6 +37,8 @@ train.py               # unified training entry point
 evaluate.py            # student/teacher checkpoint evaluation
 tools/                 # data preparation and anchor generation
 scripts/               # reproducible Synapse commands
+natural_segmentation/
+  voc2012/              # DINOv2-B VOC training, fixed splits, and ablations
 tests/                 # method-level smoke tests
 ```
 
@@ -93,4 +100,10 @@ python evaluate.py \
   for the reported result.
 
 Additional parameter settings will be released after paper acceptance.
+
+## Pascal VOC 2012
+
+Preparation, anchor generation, the deduplicated multi-GPU schedule, and
+third-party attribution are documented in
+[`natural_segmentation/voc2012/README.md`](natural_segmentation/voc2012/README.md).
 

@@ -10,4 +10,6 @@ torchvision>=0.15
 einops>=0.6
 dynamic-network-architectures>=0.3
 transformers>=4.38
+PyYAML>=6.0
+tensorboard>=2.12
 
