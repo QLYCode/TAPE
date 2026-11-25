@@ -18,7 +18,7 @@ class SemiDataset(Dataset):
         self.root = root
         self.mode = mode
         self.size = size
-
+        
         if mode == 'train_l' or mode == 'train_u':
             with open(id_path, 'r') as f:
                 self.ids = f.read().splitlines()
@@ -35,8 +35,8 @@ class SemiDataset(Dataset):
         if self.mode == 'train_u':
             mask = Image.fromarray(np.zeros((img.size[1], img.size[0]), dtype=np.uint8))
         else:
-            mask = Image.fromarray(np.array(Image.open(os.path.join(self.root, id.split(' ')[1]))))
-
+            mask = Image.fromarray(np.array(Image.open(os.path.join(self.root, id.split(' ')[1])))) 
+        
         if self.mode == 'val':
             img, mask = normalize(img, mask)
             return img, mask, id
@@ -48,7 +48,7 @@ class SemiDataset(Dataset):
 
         if self.mode == 'train_l':
             return normalize(img, mask)
-
+        
         img_w, img_s1, img_s2 = deepcopy(img), deepcopy(img), deepcopy(img)
 
         if random.random() < 0.8:
