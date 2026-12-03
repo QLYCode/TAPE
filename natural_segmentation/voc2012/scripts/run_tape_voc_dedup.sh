@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-PYTHON=${PYTHON:-/ntuzfs/luyi/anaconda3/envs/umamba/bin/python}
+PYTHON=${PYTHON:-python}
 CONFIG=${CONFIG:-configs/pascal_tape.yaml}
 ANCHORS=${ANCHORS:-voc_clip_anchors.pt}
 OUT=${OUT:-experiments/tape_voc}

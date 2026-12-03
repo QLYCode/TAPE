@@ -1,5 +1,5 @@
 dataset: pascal
-data_root: /ntuzfs/luyi/datasets/VOC2012_original/VOCdevkit/VOC2012
+data_root: /path/to/VOCdevkit/VOC2012
 nclass: 21
 crop_size: 518
 

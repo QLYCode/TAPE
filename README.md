@@ -73,31 +73,39 @@ Set the dataset root and launch one of the controlled variants:
 
 ```bash
 export SYNAPSE_ROOT=/path/to/synapse
-bash scripts/train_synapse.sh mean-teacher 0
-bash scripts/train_synapse.sh tape 1
+bash scripts/train_synapse.sh tape 0 10          # 10% labeled
+bash scripts/train_synapse.sh tape 1 20          # 20% labeled
+bash scripts/train_synapse.sh mean-teacher 2 10
 ```
 
 All variants use the same split, seed, backbone, optimization schedule, and
-evaluation protocol. Test metrics are monitoring-only and do not select the
-reported checkpoint.
+evaluation protocol. The reported result is the model at the last iteration
+(20,000); test metrics logged during training are monitoring-only and do not
+select the reported checkpoint.
 
 ## Evaluation
 
 ```bash
 python evaluate.py \
-  --checkpoint model/SynapsePNG/tape/full_state/best_val_student.pth \
+  --checkpoint model/SynapsePNG/<exp>/<subdir>/iter_020000.pth \
   --data-dir "$SYNAPSE_ROOT/dcmamba_h5" \
-  --role ema_model \
+  --role model \
   --device cuda:0
 ```
 
+`evaluate.py` reports per-organ DSC and ASD. ASD is counted as 0 for an organ
+whose prediction or ground truth is empty in a test volume.
+
 ## Reproducibility
 
-- Default split seed: `1337`
-- Default labeled ratio: `10%`
+- Split seed: `1337`
+- Labeled data: 10% (256 of 2,211 training slices) or 20% (522 slices); labeled
+  slices are drawn from every training case in proportion to its slice count
+  (`--dcmamba_sampling stratified`)
 - Backbone: UMamba
-- Validation selects checkpoints; the independent test set is evaluated once
-  for the reported result.
+- TAPE: constant `beta = 0.1`, text-initialised prototypes, stop-gradient on
+  the unlabeled paths, anchor branch enabled after 3,000 iterations
+- The last iteration is reported; no checkpoint is selected on the test set.
 
 Additional parameter settings will be released after paper acceptance.
 

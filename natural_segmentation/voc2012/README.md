@@ -43,7 +43,24 @@ bash scripts/run_tape_voc_dedup.sh
 ```
 
 The 1/16 full run is reused for the textual-reference, momentum `0.99`, and
-anchor-weight `0.10` entries. `mean_teacher_unet_voc.py` supplies the single
+anchor-weight `0.10` entries.
+
+### Effective batch 16
+
+The main results use the official UniMatch-V2 effective batch of 16
+(2 images per GPU, 4 GPUs, 2 gradient-accumulation steps;
+`configs/pascal_tape_eff16.yaml`). Anchors and prototypes are synchronised
+across GPUs.
+
+```bash
+bash scripts/run_tape_voc_eff16.sh 183 0,1,2,3
+```
+
+Component ablations add one flag to the same command: `--tape-eta 0` (no
+anchor-alignment loss), `--no-text-init` (prototypes not initialised from the
+anchors), `--no-grad-isolation` (unlabeled branches may update the anchors),
+or `--tape-start-epoch 999` (TAPE disabled, i.e. UniMatch-V2 in the same
+setting). `mean_teacher_unet_voc.py` supplies the single
 UNet Mean Teacher control. Data, generated anchors, pretrained weights,
 checkpoints, and logs are intentionally excluded from version control.
 

@@ -1,10 +1,12 @@
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 import logging
 import os
 import pprint
 
 import torch
+import torch.distributed as dist
 from torch import nn
 import torch.nn.functional as F
 import torch.backends.cudnn as cudnn
@@ -41,6 +43,100 @@ parser.add_argument('--seed', type=int, default=1337)
 parser.add_argument('--epochs', type=int, default=None)
 parser.add_argument('--max-iters-per-epoch', type=int, default=0)
 parser.add_argument('--skip-eval', action='store_true')
+parser.add_argument('--accum-steps', type=int, default=1,
+                    help='gradient accumulation: effective batch = batch_size x ngpus x accum_steps')
+# component switches for the VOC ablation (defaults = full TAPE, unchanged behaviour)
+parser.add_argument('--no-text-init', action='store_true',
+                    help='TI off: do not initialise the visual prototypes V from the textual anchors')
+parser.add_argument('--no-grad-isolation', action='store_true',
+                    help='GI off: unlabeled (strong-view) branches may back-propagate into the anchors')
+
+
+def broadcast_module(module):
+    """Make every rank start from rank 0's anchors / prototypes (their init is not seeded per rank)."""
+    for t in list(module.parameters()) + list(module.buffers()):
+        dist.broadcast(t.data, src=0)
+
+
+def allreduce_grads_mean(module, world_size):
+    """anchors are outside DDP, so their gradients must be averaged across ranks by hand."""
+    for p in module.parameters():
+        if p.grad is not None:
+            dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+            p.grad.div_(world_size)
+
+
+@torch.no_grad()
+def update_prototypes_synced(prototypes, feat, labels, world_size):
+    """Same EMA as TetherPrototypes.update, but class sums / counts are pooled over all ranks first,
+    so every rank applies an identical update. Falls back to the original update on one GPU."""
+    if world_size == 1:
+        prototypes.update(feat, labels)
+        return
+    f = feat.float().permute(0, 2, 3, 1).reshape(-1, feat.shape[1])
+    y = labels.reshape(-1)
+    keep = y >= 0
+    f, y = f[keep], y[keep]
+    onehot = F.one_hot(y, prototypes.k).float() if y.numel() else f.new_zeros(0, prototypes.k)
+    stats = torch.cat([onehot.t() @ f, onehot.sum(0, keepdim=True).t()], dim=1)  # [K, C+1]
+    dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+    cnt = stats[:, -1]
+    cen = stats[:, :-1] / cnt.clamp(min=1.0).unsqueeze(1)
+    present = cnt > 0
+    first = present & (prototypes.seen == 0)
+    upd = present & ~first
+    prototypes.V[first] = cen[first]
+    prototypes.V[upd] = prototypes.momentum * prototypes.V[upd] + (1.0 - prototypes.momentum) * cen[upd]
+    prototypes.seen[present] = 1.0
+
+
+def forward_backward(model, prototypes, anchors, args, cfg, criterion_l, criterion_u, tape_active,
+                     img_x, mask_x, img_u_s1, img_u_s2, mask_u_w, conf_u_w, ignore_mask,
+                     cutmix_box1, cutmix_box2, accum):
+    """Original UniMatch-V2 + TAPE forward and losses; backward on loss / accum (gradient accumulation)."""
+    pred_x, feat_x = model(img_x, return_feature=True)
+    pred_u_s, feat_u_s = model(torch.cat((img_u_s1, img_u_s2)), comp_drop=True, return_feature=True)
+    pred_u_s1, pred_u_s2 = pred_u_s.chunk(2)
+    feat_u_s1, feat_u_s2 = feat_u_s.chunk(2)
+    tape_loss = pred_x.new_zeros(())
+    if tape_active:
+        proto_l = prototypes.make(anchors.proto(sg=False))
+        proto_u = prototypes.make(anchors.proto(sg=not args.no_grad_isolation))   # GI: stop-grad on unlabeled paths
+        z_x = prototypes.logits(feat_x, proto_l)
+        z_s1 = prototypes.logits(feat_u_s1, proto_u)
+        z_s2 = prototypes.logits(feat_u_s2, proto_u)
+        pred_x = pred_x + args.alpha_max * F.interpolate(z_x, size=pred_x.shape[-2:], mode='bilinear', align_corners=False)
+        pred_u_s1 = pred_u_s1 + args.alpha_max * F.interpolate(z_s1, size=pred_u_s1.shape[-2:], mode='bilinear', align_corners=False)
+        pred_u_s2 = pred_u_s2 + args.alpha_max * F.interpolate(z_s2, size=pred_u_s2.shape[-2:], mode='bilinear', align_corners=False)
+        y_proto = F.interpolate(mask_x.unsqueeze(1).float(), size=z_x.shape[-2:], mode='nearest').squeeze(1).long()
+        tape_loss = args.tape_eta * F.cross_entropy(z_x.float(), y_proto, ignore_index=255)
+
+    mask_u_w_cutmixed1, conf_u_w_cutmixed1, ignore_mask_cutmixed1 = mask_u_w.clone(), conf_u_w.clone(), ignore_mask.clone()
+    mask_u_w_cutmixed2, conf_u_w_cutmixed2, ignore_mask_cutmixed2 = mask_u_w.clone(), conf_u_w.clone(), ignore_mask.clone()
+
+    mask_u_w_cutmixed1[cutmix_box1 == 1] = mask_u_w.flip(0)[cutmix_box1 == 1]
+    conf_u_w_cutmixed1[cutmix_box1 == 1] = conf_u_w.flip(0)[cutmix_box1 == 1]
+    ignore_mask_cutmixed1[cutmix_box1 == 1] = ignore_mask.flip(0)[cutmix_box1 == 1]
+
+    mask_u_w_cutmixed2[cutmix_box2 == 1] = mask_u_w.flip(0)[cutmix_box2 == 1]
+    conf_u_w_cutmixed2[cutmix_box2 == 1] = conf_u_w.flip(0)[cutmix_box2 == 1]
+    ignore_mask_cutmixed2[cutmix_box2 == 1] = ignore_mask.flip(0)[cutmix_box2 == 1]
+
+    loss_x = criterion_l(pred_x, mask_x)
+
+    loss_u_s1 = criterion_u(pred_u_s1, mask_u_w_cutmixed1)
+    loss_u_s1 = loss_u_s1 * ((conf_u_w_cutmixed1 >= cfg['conf_thresh']) & (ignore_mask_cutmixed1 != 255))
+    loss_u_s1 = loss_u_s1.sum() / (ignore_mask_cutmixed1 != 255).sum().item()
+
+    loss_u_s2 = criterion_u(pred_u_s2, mask_u_w_cutmixed2)
+    loss_u_s2 = loss_u_s2 * ((conf_u_w_cutmixed2 >= cfg['conf_thresh']) & (ignore_mask_cutmixed2 != 255))
+    loss_u_s2 = loss_u_s2.sum() / (ignore_mask_cutmixed2 != 255).sum().item()
+
+    loss_u_s = (loss_u_s1 + loss_u_s2) / 2.0
+
+    loss = (loss_x + loss_u_s) / 2.0 + tape_loss
+    (loss / accum).backward()
+    return loss.detach(), loss_x.detach(), loss_u_s.detach(), feat_x
 
 
 class TapeEval(nn.Module):
@@ -109,7 +205,7 @@ def main():
                                   momentum=args.teacher_momentum,
                                   temperature=args.tape_temperature,
                                   init_mode='centroid' if args.reference == 'visual' else 'text')
-    if args.reference != 'visual':
+    if args.reference != 'visual' and not args.no_text_init:
         prototypes.init_from_text(anchors.proto(sg=False).detach())
         
     if cfg['lock_backbone']:
@@ -134,6 +230,10 @@ def main():
     model.cuda()
     anchors.cuda()
     prototypes.cuda()
+    if world_size > 1:
+        broadcast_module(anchors)
+        broadcast_module(prototypes)
+    accum = max(1, args.accum_steps)
 
     model = torch.nn.parallel.DistributedDataParallel(
         model, device_ids=[local_rank], broadcast_buffers=False, output_device=local_rank, find_unused_parameters=True
@@ -178,7 +278,8 @@ def main():
         valset, batch_size=1, pin_memory=True, num_workers=1, drop_last=False, sampler=valsampler
     )
     
-    total_iters = len(trainloader_u) * cfg['epochs']
+    steps_per_epoch = len(trainloader_u) // accum          # optimizer steps per epoch
+    total_iters = steps_per_epoch * cfg['epochs']           # total optimizer steps (lr / EMA schedule)
     previous_best, previous_best_ema = 0.0, 0.0
     best_epoch, best_epoch_ema = 0, 0
     epoch = -1
@@ -220,7 +321,12 @@ def main():
                 (img_u_w, img_u_s1, img_u_s2, ignore_mask, cutmix_box1, cutmix_box2)) in enumerate(loader):
             if args.max_iters_per_epoch > 0 and i >= args.max_iters_per_epoch:
                 break
-            
+            if i >= steps_per_epoch * accum:   # drop an incomplete accumulation window at epoch end
+                break
+            is_step = (i + 1) % accum == 0
+            if i % accum == 0:
+                optimizer.zero_grad()
+
             img_x, mask_x = img_x.cuda(), mask_x.cuda()
             img_u_w, img_u_s1, img_u_s2 = img_u_w.cuda(), img_u_s1.cuda(), img_u_s2.cuda()
             ignore_mask, cutmix_box1, cutmix_box2 = ignore_mask.cuda(), cutmix_box1.cuda(), cutmix_box2.cuda()
@@ -240,56 +346,22 @@ def main():
             img_u_s1[cutmix_box1.unsqueeze(1).expand(img_u_s1.shape) == 1] = img_u_s1.flip(0)[cutmix_box1.unsqueeze(1).expand(img_u_s1.shape) == 1]
             img_u_s2[cutmix_box2.unsqueeze(1).expand(img_u_s2.shape) == 1] = img_u_s2.flip(0)[cutmix_box2.unsqueeze(1).expand(img_u_s2.shape) == 1]
             
-            pred_x, feat_x = model(img_x, return_feature=True)
-            pred_u_s, feat_u_s = model(torch.cat((img_u_s1, img_u_s2)), comp_drop=True, return_feature=True)
-            pred_u_s1, pred_u_s2 = pred_u_s.chunk(2)
-            feat_u_s1, feat_u_s2 = feat_u_s.chunk(2)
-            tape_loss = pred_x.new_zeros(())
-            if tape_active:
-                proto_l = prototypes.make(anchors.proto(sg=False))
-                proto_u = prototypes.make(anchors.proto(sg=True))
-                z_x = prototypes.logits(feat_x, proto_l)
-                z_s1 = prototypes.logits(feat_u_s1, proto_u)
-                z_s2 = prototypes.logits(feat_u_s2, proto_u)
-                pred_x = pred_x + args.alpha_max * F.interpolate(z_x, size=pred_x.shape[-2:], mode='bilinear', align_corners=False)
-                pred_u_s1 = pred_u_s1 + args.alpha_max * F.interpolate(z_s1, size=pred_u_s1.shape[-2:], mode='bilinear', align_corners=False)
-                pred_u_s2 = pred_u_s2 + args.alpha_max * F.interpolate(z_s2, size=pred_u_s2.shape[-2:], mode='bilinear', align_corners=False)
-                y_proto = F.interpolate(mask_x.unsqueeze(1).float(), size=z_x.shape[-2:], mode='nearest').squeeze(1).long()
-                tape_loss = args.tape_eta * F.cross_entropy(z_x.float(), y_proto, ignore_index=255)
-            
-            mask_u_w_cutmixed1, conf_u_w_cutmixed1, ignore_mask_cutmixed1 = mask_u_w.clone(), conf_u_w.clone(), ignore_mask.clone()
-            mask_u_w_cutmixed2, conf_u_w_cutmixed2, ignore_mask_cutmixed2 = mask_u_w.clone(), conf_u_w.clone(), ignore_mask.clone()
+            sync_ctx = nullcontext() if (is_step or world_size == 1) else model.no_sync()
+            with sync_ctx:
+                loss, loss_x, loss_u_s, feat_x = forward_backward(
+                    model, prototypes, anchors, args, cfg, criterion_l, criterion_u, tape_active,
+                    img_x, mask_x, img_u_s1, img_u_s2, mask_u_w, conf_u_w, ignore_mask,
+                    cutmix_box1, cutmix_box2, accum)
 
-            mask_u_w_cutmixed1[cutmix_box1 == 1] = mask_u_w.flip(0)[cutmix_box1 == 1]
-            conf_u_w_cutmixed1[cutmix_box1 == 1] = conf_u_w.flip(0)[cutmix_box1 == 1]
-            ignore_mask_cutmixed1[cutmix_box1 == 1] = ignore_mask.flip(0)[cutmix_box1 == 1]
-            
-            mask_u_w_cutmixed2[cutmix_box2 == 1] = mask_u_w.flip(0)[cutmix_box2 == 1]
-            conf_u_w_cutmixed2[cutmix_box2 == 1] = conf_u_w.flip(0)[cutmix_box2 == 1]
-            ignore_mask_cutmixed2[cutmix_box2 == 1] = ignore_mask.flip(0)[cutmix_box2 == 1]
-            
-            loss_x = criterion_l(pred_x, mask_x)
-
-            loss_u_s1 = criterion_u(pred_u_s1, mask_u_w_cutmixed1)
-            loss_u_s1 = loss_u_s1 * ((conf_u_w_cutmixed1 >= cfg['conf_thresh']) & (ignore_mask_cutmixed1 != 255))
-            loss_u_s1 = loss_u_s1.sum() / (ignore_mask_cutmixed1 != 255).sum().item()
-            
-            loss_u_s2 = criterion_u(pred_u_s2, mask_u_w_cutmixed2)
-            loss_u_s2 = loss_u_s2 * ((conf_u_w_cutmixed2 >= cfg['conf_thresh']) & (ignore_mask_cutmixed2 != 255))
-            loss_u_s2 = loss_u_s2.sum() / (ignore_mask_cutmixed2 != 255).sum().item()
-            
-            loss_u_s = (loss_u_s1 + loss_u_s2) / 2.0
-            
-            loss = (loss_x + loss_u_s) / 2.0 + tape_loss
-            
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+            if is_step:
+                if world_size > 1:
+                    allreduce_grads_mean(anchors, world_size)
+                optimizer.step()
 
             with torch.no_grad():
                 y_proto = F.interpolate(mask_x.unsqueeze(1).float(), size=feat_x.shape[-2:], mode='nearest').squeeze(1).long()
                 y_proto[y_proto == 255] = -1
-                prototypes.update(feat_x.detach(), y_proto)
+                update_prototypes_synced(prototypes, feat_x.detach(), y_proto, world_size)
 
             total_loss.update(loss.item())
             total_loss_x.update(loss_x.item())
@@ -297,28 +369,29 @@ def main():
             mask_ratio = ((conf_u_w >= cfg['conf_thresh']) & (ignore_mask != 255)).sum().item() / (ignore_mask != 255).sum()
             total_mask_ratio.update(mask_ratio.item())
 
-            iters = epoch * len(trainloader_u) + i
-            lr = cfg['lr'] * (1 - iters / total_iters) ** 0.9
-            optimizer.param_groups[0]["lr"] = lr
-            optimizer.param_groups[1]["lr"] = lr * cfg['lr_multi']
-            optimizer.param_groups[2]["lr"] = lr * cfg['lr_multi']
-            
-            ema_ratio = min(1 - 1 / (iters + 1), args.teacher_momentum)
-            
-            for param, param_ema in zip(model.parameters(), model_ema.parameters()):
-                param_ema.copy_(param_ema * ema_ratio + param.detach() * (1 - ema_ratio))
-            for buffer, buffer_ema in zip(model.buffers(), model_ema.buffers()):
-                buffer_ema.copy_(buffer_ema * ema_ratio + buffer.detach() * (1 - ema_ratio))
-            
+            iters = epoch * steps_per_epoch + i // accum   # optimizer-step index
+            if is_step:
+                lr = cfg['lr'] * (1 - iters / total_iters) ** 0.9
+                optimizer.param_groups[0]["lr"] = lr
+                optimizer.param_groups[1]["lr"] = lr * cfg['lr_multi']
+                optimizer.param_groups[2]["lr"] = lr * cfg['lr_multi']
+
+                ema_ratio = min(1 - 1 / (iters + 1), args.teacher_momentum)
+
+                for param, param_ema in zip(model.parameters(), model_ema.parameters()):
+                    param_ema.copy_(param_ema * ema_ratio + param.detach() * (1 - ema_ratio))
+                for buffer, buffer_ema in zip(model.buffers(), model_ema.buffers()):
+                    buffer_ema.copy_(buffer_ema * ema_ratio + buffer.detach() * (1 - ema_ratio))
+
             if rank == 0:
                 writer.add_scalar('train/loss_all', loss.item(), iters)
                 writer.add_scalar('train/loss_x', loss_x.item(), iters)
                 writer.add_scalar('train/loss_s', loss_u_s.item(), iters)
                 writer.add_scalar('train/mask_ratio', mask_ratio, iters)
 
-            if (i % (len(trainloader_u) // 8) == 0) and (rank == 0):
+            if (i % max(1, len(trainloader_u) // 8) == 0) and (rank == 0):
                 logger.info('Iters: {:}, LR: {:.7f}, Total loss: {:.3f}, Loss x: {:.3f}, Loss s: {:.3f}, Mask ratio: '
-                            '{:.3f}'.format(i, optimizer.param_groups[0]['lr'], total_loss.avg, total_loss_x.avg, 
+                            '{:.3f}'.format(i, optimizer.param_groups[0]['lr'], total_loss.avg, total_loss_x.avg,
                                             total_loss_s.avg, total_mask_ratio.avg))
         
         if args.skip_eval:

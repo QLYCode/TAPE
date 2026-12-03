@@ -1,0 +1,18 @@
+dataset: pascal
+data_root: /path/to/VOCdevkit/VOC2012
+nclass: 21
+crop_size: 518
+
+epochs: 60
+batch_size: 2  # per GPU; x 4 GPUs x accum 2 = 16 (official UniMatch-V2 effective batch)
+lr: 0.000005
+lr_multi: 40.0
+lock_backbone: false
+criterion:
+  name: CELoss
+  kwargs:
+    ignore_index: 255
+conf_thresh: 0.95
+
+model: dpt
+backbone: dinov2_base
