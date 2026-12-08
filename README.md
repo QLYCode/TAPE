@@ -1,6 +1,6 @@
 # TAPE
 
-Official implementation of **TAPE: Textual Anchors Debias Class Prototypes in Semi-Supervised Semantic Segmentation**.
+Official implementation of **TAPE: Debiasing Class Prototypes with Textual Anchors for Semi-Supervised Segmentation**.
  
 The repository now includes both the Synapse medical-segmentation experiments
 and a Pascal VOC 2012 extension with a DINOv2-B backbone. The latter evaluates
