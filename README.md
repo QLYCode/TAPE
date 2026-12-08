@@ -1,14 +1,7 @@
 # TAPE
 
-Official implementation of **Escaping Inherited Lock-in: Learner-Independent
-Textual Anchors for Semi-Supervised Segmentation**.
-
-TAPE addresses inherited lock-in in teacher--student segmentation. Because an
-EMA teacher is derived from the learner, its supervision can inherit the same
-class-specific mistakes. TAPE introduces frozen textual references outside this
-feedback loop and uses them to anchor visual prototypes, providing guidance
-that does not originate from the learner's own predictions.
-
+Official implementation of **TAPE: Textual Anchors Debias Class Prototypes in Semi-Supervised Semantic Segmentation**.
+ 
 The repository now includes both the Synapse medical-segmentation experiments
 and a Pascal VOC 2012 extension with a DINOv2-B backbone. The latter evaluates
 whether learner-independent anchors also transfer to natural-image semantic
@@ -18,13 +11,7 @@ segmentation under the original 92--1,464-label protocol.
 > pretrained text encoders, generated anchors, logs, and checkpoints are not
 > included.
 
-## Method variants
-
-| Variant | Learner-independent anchors | Isolated unlabeled path |
-|---|:---:|:---:|
-| Mean Teacher |  |  |
-| TAPE | ✓ | ✓ |
-
+ 
 ## Repository layout
 
 ```text
