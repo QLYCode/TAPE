@@ -1,4 +1,4 @@
-# TAPE
+
 
 Official implementation of **TAPE: Debiasing Class Prototypes with Textual Anchors for Semi-Supervised Segmentation**.
  
